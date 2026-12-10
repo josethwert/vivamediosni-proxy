@@ -121,3 +121,20 @@ const PORT = process.env.PORT || 3000;
 app.listen(PORT, () => {
     console.log(`Proxy Viva escuchando en el puerto ${PORT}`);
 });
+
+app.get('/viva.m3u', (req, res) => {
+    const proto = req.get('x-forwarded-proto') || req.protocol || 'https';
+    const host = req.get('host');
+    const streamOriginal = 'https://cdn.vivamediosni.com/viva/main_stream.m3u8';
+    const urlProxy = `${proto}://${host}/api/stream?url=${encodeURIComponent(streamOriginal)}`;
+
+    const contenidoM3U = [
+        '#EXTM3U',
+        '#EXTINF:-1 tvg-id="Canal13.ni" tvg-name="Viva Nicaragua" group-title="Nacionales",Canal 13 - Viva Nicaragua',
+        urlProxy
+    ].join('\n');
+
+    res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="viva.m3u"');
+    res.send(contenidoM3U);
+});
