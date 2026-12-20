@@ -1,4 +1,51 @@
 
+const express = require('express');
+const http = require('http');
+const https = require('https');
+const cors = require('cors');
+
+const app = express();
+
+app.use(cors());
+
+const DOMINIOS_PERMITIDOS = [
+    'cdn.vivamediosni.com',
+    'vivamediosni.com'
+];
+
+function esUrlPermitida(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+
+        if (!['http:', 'https:'].includes(parsed.protocol)) {
+            return false;
+        }
+
+        return DOMINIOS_PERMITIDOS.some(
+            dom => parsed.hostname === dom ||
+                   parsed.hostname.endsWith('.' + dom)
+        );
+    } catch (e) {
+        return false;
+    }
+}
+
+function construirUrlProxy(req, targetUrl) {
+    const proto = req.get('x-forwarded-proto') || req.protocol;
+    const host = req.get('host');
+
+    return `${proto}://${host}/api/stream?url=${encodeURIComponent(targetUrl)}`;
+}
+
+// Health check
+app.get('/', (req, res) => {
+    res.status(200).json({
+        status: 'OK',
+        servicio: 'vivamediosni-stream-proxy'
+    });
+});
+
+// Proxy HLS
 app.get('/api/stream', (req, res) => {
     const targetUrl = req.query.url;
 
@@ -25,14 +72,13 @@ app.get('/api/stream', (req, res) => {
         }
     };
 
-    const proxyReq = client.get(targetUrl, options, (proxyRes) => {
+    const proxyReq = client.get(targetUrl, options, proxyRes => {
         const status = proxyRes.statusCode || 502;
         const contentType = proxyRes.headers['content-type'] || '';
 
         if (status >= 400) {
-            res.status(status).send(`Error del origen: ${status}`);
             proxyRes.resume();
-            return;
+            return res.status(status).send(`Error del origen: ${status}`);
         }
 
         const esManifiesto =
@@ -52,6 +98,7 @@ app.get('/api/stream', (req, res) => {
                 if (res.destroyed) return;
 
                 const baseUrl = new URL('.', targetUrl);
+
                 const lineas = body.split(/\r?\n/);
 
                 const reescritas = lineas.map(linea => {
@@ -72,12 +119,16 @@ app.get('/api/stream', (req, res) => {
                     'application/vnd.apple.mpegurl'
                 );
                 res.setHeader('Cache-Control', 'no-store');
+
                 res.send(reescritas.join('\n'));
             });
 
             proxyRes.on('error', err => {
                 console.error('Error leyendo manifiesto:', err.message);
-                if (!res.headersSent) res.status(502).end();
+
+                if (!res.headersSent) {
+                    res.status(502).end();
+                }
             });
 
         } else {
@@ -100,7 +151,10 @@ app.get('/api/stream', (req, res) => {
 
             proxyRes.on('error', err => {
                 console.error('Error en segmento:', err.message);
-                if (!res.destroyed) res.destroy(err);
+
+                if (!res.destroyed) {
+                    res.destroy(err);
+                }
             });
 
             proxyRes.pipe(res);
@@ -134,4 +188,30 @@ app.get('/api/stream', (req, res) => {
             proxyReq.destroy();
         }
     });
+});
+
+// Lista M3U
+app.get('/viva.m3u', (req, res) => {
+    const streamOriginal =
+        'https://cdn.vivamediosni.com/viva_270p/main_stream.m3u8';
+
+    const urlProxy = construirUrlProxy(req, streamOriginal);
+
+    const contenidoM3U = [
+        '#EXTM3U',
+        '#EXTINF:-1 tvg-id="Canal13.ni" tvg-name="Viva Nicaragua" group-title="Nacionales",Canal 13 - Viva Nicaragua',
+        urlProxy
+    ].join('\n');
+
+    res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
+    res.setHeader('Content-Disposition', 'inline; filename="viva.m3u"');
+
+    res.send(contenidoM3U);
+});
+
+// Iniciar servidor
+const PORT = process.env.PORT || 3000;
+
+app.listen(PORT, () => {
+    console.log(`Proxy Viva escuchando en el puerto ${PORT}`);
 });
