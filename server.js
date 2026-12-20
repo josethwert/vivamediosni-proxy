@@ -46,6 +46,7 @@ app.get('/', (req, res) => {
 });
 
 // Proxy HLS
+
 app.get('/api/stream', (req, res) => {
     const targetUrl = req.query.url;
 
@@ -54,11 +55,24 @@ app.get('/api/stream', (req, res) => {
     }
 
     if (!esUrlPermitida(targetUrl)) {
+        console.error('[PROXY] Dominio no permitido');
         return res.status(403).send('Dominio no permitido');
     }
 
     const parsed = new URL(targetUrl);
     const client = parsed.protocol === 'https:' ? https : http;
+    const inicio = Date.now();
+
+    const esManifiesto = /\.m3u8($|\?)/i.test(parsed.pathname);
+    const tipo = esManifiesto ? 'M3U8' : 'SEGMENTO';
+    const recurso = parsed.pathname.split('/').pop();
+
+    let bytesRecibidos = 0;
+    let estadoOrigen = 0;
+
+    console.log(
+        `[INICIO] ${tipo} | ${recurso} | ${new Date().toISOString()}`
+    );
 
     const options = {
         headers: {
@@ -66,26 +80,33 @@ app.get('/api/stream', (req, res) => {
             'Referer': 'https://www.vivamediosni.com/',
             'Origin': 'https://www.vivamediosni.com',
             'Accept': '*/*',
-            ...(req.headers.range
-                ? { 'Range': req.headers.range }
-                : {})
+            ...(req.headers.range ? { 'Range': req.headers.range } : {})
         }
     };
 
     const proxyReq = client.get(targetUrl, options, proxyRes => {
-        const status = proxyRes.statusCode || 502;
-        const contentType = proxyRes.headers['content-type'] || '';
+        estadoOrigen = proxyRes.statusCode || 0;
 
-        if (status >= 400) {
+        console.log(
+            `[ORIGEN] ${tipo} | ${recurso} | HTTP ${estadoOrigen} | ${Date.now() - inicio} ms`
+        );
+
+        if (estadoOrigen >= 400) {
+            console.error(
+                `[ERROR HTTP] ${tipo} | ${recurso} | HTTP ${estadoOrigen}`
+            );
             proxyRes.resume();
-            return res.status(status).send(`Error del origen: ${status}`);
+            return res.status(estadoOrigen).send(
+                `Error del origen: ${estadoOrigen}`
+            );
         }
 
-        const esManifiesto =
-            /\.m3u8($|\?)/i.test(targetUrl) ||
-            /mpegurl/i.test(contentType);
+        const contentType = proxyRes.headers['content-type'] || '';
 
-        if (esManifiesto) {
+        const esLista =
+            esManifiesto || /mpegurl/i.test(contentType);
+
+        if (esLista) {
             let body = '';
 
             proxyRes.setEncoding('utf8');
@@ -121,18 +142,28 @@ app.get('/api/stream', (req, res) => {
                 res.setHeader('Cache-Control', 'no-store');
 
                 res.send(reescritas.join('\n'));
+
+                console.log(
+                    `[M3U8 OK] ${recurso} | ${body.length} caracteres | ${Date.now() - inicio} ms`
+                );
             });
 
             proxyRes.on('error', err => {
-                console.error('Error leyendo manifiesto:', err.message);
+                console.error(
+                    `[ERROR LEYENDO M3U8] ${recurso} | ${err.message}`
+                );
 
                 if (!res.headersSent) {
                     res.status(502).end();
                 }
             });
 
+            proxyRes.on('aborted', () => {
+                console.error(`[M3U8 INTERRUMPIDO] ${recurso}`);
+            });
+
         } else {
-            res.status(status);
+            res.status(estadoOrigen);
 
             const headers = [
                 'content-type',
@@ -149,8 +180,26 @@ app.get('/api/stream', (req, res) => {
                 }
             });
 
+            proxyRes.on('data', chunk => {
+                bytesRecibidos += chunk.length;
+            });
+
+            proxyRes.on('end', () => {
+                console.log(
+                    `[SEGMENTO OK] ${recurso} | ${bytesRecibidos} bytes | ${Date.now() - inicio} ms`
+                );
+            });
+
+            proxyRes.on('aborted', () => {
+                console.error(
+                    `[SEGMENTO INTERRUMPIDO] ${recurso} | ${bytesRecibidos} bytes recibidos`
+                );
+            });
+
             proxyRes.on('error', err => {
-                console.error('Error en segmento:', err.message);
+                console.error(
+                    `[ERROR SEGMENTO] ${recurso} | ${err.message}`
+                );
 
                 if (!res.destroyed) {
                     res.destroy(err);
@@ -160,6 +209,45 @@ app.get('/api/stream', (req, res) => {
             proxyRes.pipe(res);
         }
     });
+
+    proxyReq.setTimeout(60000, () => {
+        console.error(
+            `[TIMEOUT ORIGEN] ${tipo} | ${recurso} | 60 segundos sin actividad`
+        );
+
+        proxyReq.destroy(new Error('Timeout del origen'));
+
+        if (!res.headersSent) {
+            res.status(504).send('Tiempo de espera agotado');
+        }
+    });
+
+    proxyReq.on('error', err => {
+        console.error(
+            `[ERROR CONEXION] ${tipo} | ${recurso} | ${err.message}`
+        );
+
+        if (!res.headersSent && !res.destroyed) {
+            res.status(502).send('Error al conectar con el origen');
+        }
+    });
+
+    req.on('aborted', () => {
+        console.warn(`[CLIENTE ABORTÓ] ${tipo} | ${recurso}`);
+        proxyReq.destroy();
+    });
+
+    res.on('close', () => {
+        if (!res.writableEnded) {
+            console.warn(
+                `[CLIENTE DESCONECTADO] ${tipo} | ${recurso} | ${bytesRecibidos} bytes`
+            );
+
+            proxyReq.destroy();
+        }
+    });
+});
+
 
     proxyReq.setTimeout(60000, () => {
         console.error('Tiempo de espera agotado:', targetUrl);
