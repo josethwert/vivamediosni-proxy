@@ -5,13 +5,22 @@ const https = require('https');
 const cors = require('cors');
 
 const app = express();
-
 app.use(cors());
+
+// ========================================
+// CONFIGURACION
+// ========================================
 
 const DOMINIOS_PERMITIDOS = [
     'cdn.vivamediosni.com',
     'vivamediosni.com'
 ];
+
+const PORT = process.env.PORT || 3000;
+
+// ========================================
+// VALIDAR URL
+// ========================================
 
 function esUrlPermitida(rawUrl) {
     try {
@@ -21,14 +30,19 @@ function esUrlPermitida(rawUrl) {
             return false;
         }
 
-        return DOMINIOS_PERMITIDOS.some(
-            dom => parsed.hostname === dom ||
-                   parsed.hostname.endsWith('.' + dom)
+        return DOMINIOS_PERMITIDOS.some(dom =>
+            parsed.hostname === dom ||
+            parsed.hostname.endsWith('.' + dom)
         );
+
     } catch (e) {
         return false;
     }
 }
+
+// ========================================
+// CONSTRUIR URL DEL PROXY
+// ========================================
 
 function construirUrlProxy(req, targetUrl) {
     const proto = req.get('x-forwarded-proto') || req.protocol;
@@ -37,7 +51,10 @@ function construirUrlProxy(req, targetUrl) {
     return `${proto}://${host}/api/stream?url=${encodeURIComponent(targetUrl)}`;
 }
 
-// Health check
+// ========================================
+// RUTA PRINCIPAL
+// ========================================
+
 app.get('/', (req, res) => {
     res.status(200).json({
         status: 'OK',
@@ -45,9 +62,12 @@ app.get('/', (req, res) => {
     });
 });
 
-// Proxy HLS
+// ========================================
+// PROXY DE VIDEO Y MANIFIESTOS
+// ========================================
 
 app.get('/api/stream', (req, res) => {
+
     const targetUrl = req.query.url;
 
     if (!targetUrl) {
@@ -61,6 +81,7 @@ app.get('/api/stream', (req, res) => {
 
     const parsed = new URL(targetUrl);
     const client = parsed.protocol === 'https:' ? https : http;
+
     const inicio = Date.now();
 
     const esManifiesto = /\.m3u8($|\?)/i.test(parsed.pathname);
@@ -68,7 +89,6 @@ app.get('/api/stream', (req, res) => {
     const recurso = parsed.pathname.split('/').pop();
 
     let bytesRecibidos = 0;
-    let estadoOrigen = 0;
 
     console.log(
         `[INICIO] ${tipo} | ${recurso} | ${new Date().toISOString()}`
@@ -80,33 +100,47 @@ app.get('/api/stream', (req, res) => {
             'Referer': 'https://www.vivamediosni.com/',
             'Origin': 'https://www.vivamediosni.com',
             'Accept': '*/*',
-            ...(req.headers.range ? { 'Range': req.headers.range } : {})
+            ...(req.headers.range
+                ? { 'Range': req.headers.range }
+                : {})
         }
     };
 
     const proxyReq = client.get(targetUrl, options, proxyRes => {
-        estadoOrigen = proxyRes.statusCode || 0;
+
+        const estadoOrigen = proxyRes.statusCode || 502;
+        const contentType = proxyRes.headers['content-type'] || '';
 
         console.log(
             `[ORIGEN] ${tipo} | ${recurso} | HTTP ${estadoOrigen} | ${Date.now() - inicio} ms`
         );
 
+        // --------------------------------
+        // ERRORES HTTP DEL ORIGEN
+        // --------------------------------
+
         if (estadoOrigen >= 400) {
+
             console.error(
                 `[ERROR HTTP] ${tipo} | ${recurso} | HTTP ${estadoOrigen}`
             );
+
             proxyRes.resume();
+
             return res.status(estadoOrigen).send(
                 `Error del origen: ${estadoOrigen}`
             );
         }
 
-        const contentType = proxyRes.headers['content-type'] || '';
-
         const esLista =
             esManifiesto || /mpegurl/i.test(contentType);
 
+        // =================================
+        // PROCESAMIENTO M3U8
+        // =================================
+
         if (esLista) {
+
             let body = '';
 
             proxyRes.setEncoding('utf8');
@@ -116,6 +150,7 @@ app.get('/api/stream', (req, res) => {
             });
 
             proxyRes.on('end', () => {
+
                 if (res.destroyed) return;
 
                 const baseUrl = new URL('.', targetUrl);
@@ -123,6 +158,7 @@ app.get('/api/stream', (req, res) => {
                 const lineas = body.split(/\r?\n/);
 
                 const reescritas = lineas.map(linea => {
+
                     const limpia = linea.trim();
 
                     if (!limpia || limpia.startsWith('#')) {
@@ -135,10 +171,12 @@ app.get('/api/stream', (req, res) => {
                 });
 
                 res.status(200);
+
                 res.setHeader(
                     'Content-Type',
                     'application/vnd.apple.mpegurl'
                 );
+
                 res.setHeader('Cache-Control', 'no-store');
 
                 res.send(reescritas.join('\n'));
@@ -148,7 +186,14 @@ app.get('/api/stream', (req, res) => {
                 );
             });
 
+            proxyRes.on('aborted', () => {
+                console.error(
+                    `[M3U8 INTERRUMPIDO] ${recurso}`
+                );
+            });
+
             proxyRes.on('error', err => {
+
                 console.error(
                     `[ERROR LEYENDO M3U8] ${recurso} | ${err.message}`
                 );
@@ -158,11 +203,14 @@ app.get('/api/stream', (req, res) => {
                 }
             });
 
-            proxyRes.on('aborted', () => {
-                console.error(`[M3U8 INTERRUMPIDO] ${recurso}`);
-            });
+        }
 
-        } else {
+        // =================================
+        // PROCESAMIENTO DE SEGMENTOS TS
+        // =================================
+
+        else {
+
             res.status(estadoOrigen);
 
             const headers = [
@@ -175,9 +223,11 @@ app.get('/api/stream', (req, res) => {
             ];
 
             headers.forEach(name => {
+
                 if (proxyRes.headers[name]) {
                     res.setHeader(name, proxyRes.headers[name]);
                 }
+
             });
 
             proxyRes.on('data', chunk => {
@@ -185,18 +235,23 @@ app.get('/api/stream', (req, res) => {
             });
 
             proxyRes.on('end', () => {
+
                 console.log(
                     `[SEGMENTO OK] ${recurso} | ${bytesRecibidos} bytes | ${Date.now() - inicio} ms`
                 );
+
             });
 
             proxyRes.on('aborted', () => {
+
                 console.error(
                     `[SEGMENTO INTERRUMPIDO] ${recurso} | ${bytesRecibidos} bytes recibidos`
                 );
+
             });
 
             proxyRes.on('error', err => {
+
                 console.error(
                     `[ERROR SEGMENTO] ${recurso} | ${err.message}`
                 );
@@ -204,13 +259,20 @@ app.get('/api/stream', (req, res) => {
                 if (!res.destroyed) {
                     res.destroy(err);
                 }
+
             });
 
             proxyRes.pipe(res);
         }
+
     });
 
+    // =================================
+    // TIMEOUT
+    // =================================
+
     proxyReq.setTimeout(60000, () => {
+
         console.error(
             `[TIMEOUT ORIGEN] ${tipo} | ${recurso} | 60 segundos sin actividad`
         );
@@ -220,9 +282,15 @@ app.get('/api/stream', (req, res) => {
         if (!res.headersSent) {
             res.status(504).send('Tiempo de espera agotado');
         }
+
     });
 
+    // =================================
+    // ERRORES DE CONEXION
+    // =================================
+
     proxyReq.on('error', err => {
+
         console.error(
             `[ERROR CONEXION] ${tipo} | ${recurso} | ${err.message}`
         );
@@ -230,56 +298,44 @@ app.get('/api/stream', (req, res) => {
         if (!res.headersSent && !res.destroyed) {
             res.status(502).send('Error al conectar con el origen');
         }
+
     });
 
+    // =================================
+    // DESCONECTAR SOLICITUDES CANCELADAS
+    // =================================
+
     req.on('aborted', () => {
-        console.warn(`[CLIENTE ABORTÓ] ${tipo} | ${recurso}`);
+
+        console.warn(
+            `[CLIENTE ABORTÓ] ${tipo} | ${recurso}`
+        );
+
         proxyReq.destroy();
+
     });
 
     res.on('close', () => {
+
         if (!res.writableEnded) {
+
             console.warn(
                 `[CLIENTE DESCONECTADO] ${tipo} | ${recurso} | ${bytesRecibidos} bytes`
             );
 
             proxyReq.destroy();
         }
+
     });
+
 });
 
+// ========================================
+// LISTA M3U
+// ========================================
 
-    proxyReq.setTimeout(60000, () => {
-        console.error('Tiempo de espera agotado:', targetUrl);
-
-        proxyReq.destroy(new Error('Timeout del origen'));
-
-        if (!res.headersSent) {
-            res.status(504).send('Tiempo de espera agotado');
-        }
-    });
-
-    proxyReq.on('error', err => {
-        console.error('Error de conexión:', err.message);
-
-        if (!res.headersSent) {
-            res.status(502).send('Error al conectar con el origen');
-        }
-    });
-
-    req.on('aborted', () => {
-        proxyReq.destroy();
-    });
-
-    res.on('close', () => {
-        if (!res.writableEnded) {
-            proxyReq.destroy();
-        }
-    });
-});
-
-// Lista M3U
 app.get('/viva.m3u', (req, res) => {
+
     const streamOriginal =
         'https://cdn.vivamediosni.com/viva_270p/main_stream.m3u8';
 
@@ -291,15 +347,30 @@ app.get('/viva.m3u', (req, res) => {
         urlProxy
     ].join('\n');
 
-    res.setHeader('Content-Type', 'audio/x-mpegurl; charset=utf-8');
-    res.setHeader('Content-Disposition', 'inline; filename="viva.m3u"');
+    res.setHeader(
+        'Content-Type',
+        'audio/x-mpegurl; charset=utf-8'
+    );
+
+    res.setHeader(
+        'Content-Disposition',
+        'inline; filename="viva.m3u"'
+    );
 
     res.send(contenidoM3U);
+
 });
 
-// Iniciar servidor
-const PORT = process.env.PORT || 3000;
+// ========================================
+// INICIAR SERVIDOR
+// ========================================
 
 app.listen(PORT, () => {
-    console.log(`Proxy Viva escuchando en el puerto ${PORT}`);
+
+    console.log('====================================');
+    console.log(' PROXY VIVA NICARAGUA INICIADO');
+    console.log(` Puerto: ${PORT}`);
+    console.log(' Diagnostico de solicitudes activado');
+    console.log('====================================');
+
 });
